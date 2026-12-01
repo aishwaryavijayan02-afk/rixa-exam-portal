@@ -18,12 +18,17 @@ export default function SupabaseSync() {
       running = true;
       try {
         await examStore.syncApprovalCollections();
+        // Questions uploaded elsewhere (even by an older app version) are
+        // checked against the Bloom's verb table too. Saves only on changes.
+        examStore.applyBloomTableToAll();
       } finally {
         running = false;
       }
     };
 
-    void examStore.syncFromSupabase();
+    // Bloom's verb-table check: right away on local data, and again after the first sync.
+    examStore.applyBloomTableToAll();
+    void examStore.syncFromSupabase().finally(() => examStore.applyBloomTableToAll());
     const timer = window.setInterval(() => void pull(), APPROVAL_SYNC_INTERVAL_MS);
     const onFocus = () => void pull();
     window.addEventListener("focus", onFocus);

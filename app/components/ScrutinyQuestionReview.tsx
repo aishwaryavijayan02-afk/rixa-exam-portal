@@ -170,6 +170,11 @@ export default function ScrutinyQuestionReview({
           <div style={{ marginTop: "7px", display: "flex", flexWrap: "wrap", gap: "6px", alignItems: "center", fontSize: "11px", fontWeight: 700 }}>
             {/* Bloom's level as uploaded (read-only here) */}
             <span style={{ padding: "2px 8px", borderRadius: "999px", color: "#ffffff", background: LEVEL_COLORS[level - 1] }}>L{level} · {BLOOM_LEVELS[level - 1]}</span>
+            {q.bloomOriginal && q.bloomOriginal !== q.bloomLevel && (
+              <span title={`Checked against the Revised Bloom's Taxonomy verb table${q.bloomVerb ? ` (verb "${q.bloomVerb}")` : ""}`} style={{ padding: "2px 8px", borderRadius: "999px", background: "#fff7ed", border: "1px solid #fed7aa", color: "#9a3412" }}>
+                Bloom corrected from {q.bloomOriginal}{q.bloomVerb ? ` · "${q.bloomVerb}"` : ""}
+              </span>
+            )}
             <span style={{ padding: "2px 8px", borderRadius: "999px", background: "#f1f5f9", color: "#475569" }}>{q.marks || 0} marks</span>
             {q.correctAnswer && isMcq(q) && <span style={{ padding: "2px 8px", borderRadius: "999px", background: "#f1f5f9", color: "#475569" }}>Answer: {q.correctAnswer}</span>}
             <span style={{ padding: "2px 8px", borderRadius: "999px", background: "#fdf4ec", color: "#774c28" }}>Approval: {q.status}</span>

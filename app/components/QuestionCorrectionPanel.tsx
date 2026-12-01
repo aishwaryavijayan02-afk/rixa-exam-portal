@@ -125,6 +125,12 @@ export default function QuestionCorrectionPanel({
             <span style={{ padding: "2px 8px", borderRadius: "999px", background: stage.bg, color: stage.color }}>{stage.label}</span>
             <span style={{ padding: "2px 8px", borderRadius: "999px", background: "#f1f5f9", color: "#475569" }}>{q.subject}</span>
             <span style={{ padding: "2px 8px", borderRadius: "999px", background: "#f1f5f9", color: "#475569" }}>{q.unit || "Unit"} · {q.marks || 0} marks</span>
+            {q.bloomLevel && <span style={{ padding: "2px 8px", borderRadius: "999px", background: "#eef2ff", color: "#4338ca" }}>Bloom: {q.bloomLevel}</span>}
+            {q.bloomOriginal && q.bloomOriginal !== q.bloomLevel && (
+              <span title={`Checked against the Revised Bloom's Taxonomy verb table${q.bloomVerb ? ` (verb "${q.bloomVerb}")` : ""}`} style={{ padding: "2px 8px", borderRadius: "999px", background: "#fff7ed", border: "1px solid #fed7aa", color: "#9a3412" }}>
+                Bloom corrected from {q.bloomOriginal}{q.bloomVerb ? ` · "${q.bloomVerb}"` : ""}
+              </span>
+            )}
             {q.correctAnswer && isMcq(q) && <span style={{ padding: "2px 8px", borderRadius: "999px", background: "#f1f5f9", color: "#475569" }}>Answer: {q.correctAnswer}</span>}
             {mode === "reviewer" && q.uploadedBy && <span style={{ color: "#94a3b8", fontWeight: 600 }}>by {q.uploadedBy}</span>}
           </div>

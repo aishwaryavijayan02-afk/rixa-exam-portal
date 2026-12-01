@@ -2,6 +2,7 @@
 
 import { supabase, isSupabaseConfigured } from "./supabaseClient";
 import { canAllocateFaculty, AllocationLevel } from "./auth";
+import { checkBloomLevel, bloomLevelName } from "./bloomTaxonomy";
 
 // Types
 export interface SubjectItem {
@@ -95,6 +96,28 @@ export interface QuestionItem {
   correctionAt?: string;
   /** Every return / resubmission, oldest first. */
   correctionHistory?: CorrectionEntry[];
+  /** Result of the check against the university Bloom's verb table. */
+  bloomCheck?: "ok" | "corrected" | "assigned" | "no-verb";
+  /** Table verb the level was checked against. */
+  bloomVerb?: string;
+  /** Level the question had before it was corrected to fit its verb. */
+  bloomOriginal?: string;
+}
+
+/**
+ * Makes a question's Bloom level follow the university "Revised Bloom's
+ * Taxonomy Action Verbs" table (see bloomTaxonomy.checkBloomLevel). Run on
+ * every save, so any staff upload for any subject is checked and corrected.
+ */
+export function applyBloomTable(q: QuestionItem): QuestionItem {
+  if (!q || !q.question) return q;
+  const check = checkBloomLevel(q.question, q.bloomLevel);
+  const next: QuestionItem = { ...q, bloomCheck: check.status, bloomVerb: check.verb || undefined };
+  if (check.level && (check.status === "corrected" || check.status === "assigned")) {
+    next.bloomLevel = bloomLevelName(check.level);
+    if (check.status === "corrected" && check.previous) next.bloomOriginal = q.bloomOriginal || bloomLevelName(check.previous);
+  }
+  return next;
 }
 
 export interface CorrectionEntry {
@@ -1762,6 +1785,7 @@ export const examStore = {
           uploadedBy: resolvedStaff,
           email: resolvedEmail,
         } as QuestionItem;
+        list[idx] = applyBloomTable(list[idx]);
         saveToStorage("questions", list);
         resultQ = list[idx];
       } else {
@@ -1785,6 +1809,7 @@ export const examStore = {
           date: new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }),
           time: new Date().toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" }),
         };
+        resultQ = applyBloomTable(resultQ);
         list.unshift(resultQ);
         saveToStorage("questions", list);
       }
@@ -1809,6 +1834,7 @@ export const examStore = {
         date: new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }),
         time: new Date().toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" }),
       };
+      resultQ = applyBloomTable(resultQ);
       list.unshift(resultQ);
       saveToStorage("questions", list);
     }
@@ -3480,6 +3506,30 @@ export const examStore = {
     }
   },
 
+
+  /**
+   * Checks every stored question against the university Bloom's verb table
+   * and corrects the ones that do not fit (one save, synced to Supabase).
+   * Questions already checked with the same text and level are skipped.
+   */
+  applyBloomTableToAll(): { checked: number; corrected: number } {
+    const raw = getFromStorage<QuestionItem[]>("questions", []);
+    let corrected = 0;
+    let changed = false;
+    const next = raw.map((q) => {
+      const fixed = applyBloomTable(q);
+      if (fixed.bloomLevel !== q.bloomLevel || fixed.bloomCheck !== q.bloomCheck || fixed.bloomVerb !== q.bloomVerb || fixed.bloomOriginal !== q.bloomOriginal) {
+        changed = true;
+        if (fixed.bloomLevel !== q.bloomLevel) corrected += 1;
+      }
+      return fixed;
+    });
+    if (changed) {
+      saveToStorage("questions", next);
+      if (corrected) this.logActivity(`Bloom's levels corrected to the verb table for ${corrected} question(s)`, "Bloom's Taxonomy", "Checked against the Revised Bloom's Taxonomy Action Verbs table", "System");
+    }
+    return { checked: raw.length, corrected };
+  },
 
   /** Pull questions and syllabus approvals shared by all users of the pipeline. */
   async syncApprovalCollections(): Promise<void> {
