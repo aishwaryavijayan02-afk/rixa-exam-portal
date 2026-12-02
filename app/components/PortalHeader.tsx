@@ -434,6 +434,7 @@ export default function PortalHeader({ activeRoute, onCustomSearch }: PortalHead
                   <div
                     key={notif.id}
                     onClick={() => {
+                      examStore.markNotificationRead(notif.id);
                       setIsNotifOpen(false);
                       router.push("/notifications");
                     }}

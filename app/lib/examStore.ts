@@ -1,7 +1,7 @@
 "use client";
 
 import { supabase, isSupabaseConfigured } from "./supabaseClient";
-import { canAllocateFaculty, AllocationLevel } from "./auth";
+import { canAllocateFaculty, AllocationLevel, authStore } from "./auth";
 import { checkBloomLevel, bloomLevelName } from "./bloomTaxonomy";
 
 // Types
@@ -169,6 +169,25 @@ export interface NotificationItem {
   timeAgo: string;
   exactTime: string;
   status: "Unread" | "Read";
+  /**
+   * Who the notification is for (lower-case emails): a staff member's own
+   * HOD and Dean, or the staff member a HOD / Dean acted for. Notifications
+   * without recipients or recipient roles are old local ones (COE only).
+   */
+  recipients?: string[];
+  /** Roles that see it regardless of email (Scrutinizer, COE). */
+  recipientRoles?: string[];
+  senderEmail?: string;
+  senderName?: string;
+  /** Recipients who have read it / removed it from their own list. */
+  readBy?: string[];
+  hiddenFor?: string[];
+  /** ISO time it was created (timeAgo is worked out from this). */
+  createdAt?: string;
+  /** Same-kind notifications (one staff's uploads for one subject) merge. */
+  groupKey?: string;
+  /** Number of items merged into a grouped notification. */
+  count?: number;
 }
 
 export interface MessageItem {
@@ -776,7 +795,7 @@ function saveToStorage<T>(key: string, value: T): void {
 // a periodic pull brings in changes made by other users. A per-device snapshot
 // (id -> content hash) tells "changed here, not yet pushed" apart from
 // "changed or deleted on the server".
-type SyncedCollectionKey = "questions" | "syllabus_approvals" | "subject_master";
+type SyncedCollectionKey = "questions" | "syllabus_approvals" | "subject_master" | "notifications";
 type SyncRow = Record<string, unknown>;
 
 interface CollectionSyncConfig {
@@ -898,7 +917,28 @@ const SYNCED_COLLECTIONS: Record<SyncedCollectionKey, CollectionSyncConfig> = {
     }),
     fromRow: (row: any): SubjectMasterItem => (row.payload && typeof row.payload === "object" ? { ...row.payload, id: row.id } : { id: row.id, name: row.name, code: row.code, department: row.department, school: row.school, semester: row.semester || undefined }),
   },
+  notifications: {
+    table: "exam_notifications",
+    pullColumns: "id, payload, created_at",
+    toRow: (n: NotificationItem) => ({
+      id: n.id,
+      title: n.title,
+      type: n.type,
+      related_to: n.relatedTo || null,
+      recipients: n.recipients || [],
+      recipient_roles: n.recipientRoles || [],
+      sender_email: n.senderEmail || null,
+      payload: n,
+    }),
+    fromRow: (row: any): NotificationItem => ({ ...(row.payload || {}), id: row.id }),
+  },
 };
+
+// Tables that do not exist yet (migration not run): skipped until reload,
+// so every save does not repeat a failing request.
+const missingSyncTables = new Set<string>();
+const isMissingTableError = (error: { code?: string; message?: string }) =>
+  error.code === "PGRST205" || error.code === "42P01" || /could not find the table|does not exist/i.test(error.message || "");
 
 function hashSyncValue(value: unknown): string {
   const text = JSON.stringify(value) || "";
@@ -934,6 +974,7 @@ const isMissingColumnError = (error: { code?: string; message?: string }) =>
 
 function scheduleCollectionPush(key: SyncedCollectionKey): void {
   if (typeof window === "undefined" || !isSupabaseConfigured()) return;
+  if (missingSyncTables.has(SYNCED_COLLECTIONS[key].table)) return;
   window.clearTimeout(pushTimers[key]);
   pushTimers[key] = window.setTimeout(() => {
     delete pushTimers[key];
@@ -977,6 +1018,7 @@ async function pushCollection(key: SyncedCollectionKey): Promise<void> {
         ({ error } = await supabase.from(config.table).upsert(entries.map((entry) => config.toLegacyRow!(entry.item))));
       }
       if (error) {
+        if (isMissingTableError(error)) missingSyncTables.add(config.table);
         warnSyncOnce(`${key}-upsert-${error.code}`, `Supabase ${config.table} sync error: ${error.message}`);
         return;
       }
@@ -1014,12 +1056,14 @@ async function pushCollection(key: SyncedCollectionKey): Promise<void> {
 
 async function pullCollection(key: SyncedCollectionKey): Promise<void> {
   const config = SYNCED_COLLECTIONS[key];
+  if (missingSyncTables.has(config.table)) return;
   // Send pending local changes first; otherwise a row deleted here moments
   // ago would still be on the server and come straight back.
   if (cancelCollectionPush(key)) await pushCollection(key);
   if (pushInFlight[key]) await pushInFlight[key];
   const { data, error } = await supabase.from(config.table).select(config.pullColumns).order("created_at", { ascending: false });
   if (error || !data) {
+    if (error && isMissingTableError(error)) missingSyncTables.add(config.table);
     if (error) warnSyncOnce(`${key}-pull-${error.code}`, `Supabase ${config.table} fetch error: ${error.message}`);
     return;
   }
@@ -1061,6 +1105,100 @@ async function pullCollection(key: SyncedCollectionKey): Promise<void> {
   } else if (unsynced.length > 0) {
     scheduleCollectionPush(key);
   }
+}
+
+// ----------------- NOTIFICATION ROUTING -----------------
+// A staff member's request (question bank / syllabus upload, corrected
+// question) goes only to that staff member's own HOD and Dean, in the app
+// and by Outlook mail. What a HOD / Dean does to a staff member's work goes
+// back only to that staff member (and the next approver in the chain).
+
+/** Who a notification is addressed to. */
+export interface NotifyPerson {
+  email?: string;
+  name?: string;
+  role?: string;
+}
+
+const normEmail = (value?: string) => (value || "").trim().toLowerCase();
+const cleanPersonName = (value?: string) =>
+  (value || "").toLowerCase().replace(/^(mr|mrs|ms|dr|prof)\.?\s+/i, "").replace(/\([^)]*\)/g, "").replace(/[^a-z0-9]/g, "");
+const normDepartment = (value?: string) =>
+  (value || "")
+    .toLowerCase()
+    .replace(/&/g, " and ")
+    .replace(/\b(department|dept|school)\s+of\b/g, " ")
+    .replace(/[^a-z0-9]/g, "");
+
+function sameDepartment(a?: string, b?: string): boolean {
+  const x = normDepartment(a);
+  const y = normDepartment(b);
+  if (!x || !y) return false;
+  if (x === y) return true;
+  const shorter = x.length < y.length ? x : y;
+  return shorter.length >= 5 && (x.includes(y) || y.includes(x));
+}
+
+function notificationTimeAgo(iso?: string): string | null {
+  if (!iso) return null;
+  const at = Date.parse(iso);
+  if (Number.isNaN(at)) return null;
+  const minutes = Math.floor((Date.now() - at) / 60000);
+  if (minutes < 1) return "Just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} hr ago`;
+  const days = Math.floor(hours / 24);
+  return days === 1 ? "Yesterday" : `${days} days ago`;
+}
+
+/** True when this signed-in user should see the notification. */
+export function isNotificationForUser(n: NotificationItem, user: { email?: string; role?: string }): boolean {
+  const email = normEmail(user.email);
+  if (email && (n.hiddenFor || []).includes(email)) return false;
+  const recipients = n.recipients || [];
+  const roles = n.recipientRoles || [];
+  // Old notifications made before routing existed had no addressee.
+  if (recipients.length === 0 && roles.length === 0) return user.role === "COE";
+  if (email && recipients.includes(email)) return true;
+  return Boolean(user.role && roles.includes(user.role));
+}
+
+/** Outlook mail for a notification (sent by the /api/notify-mail route). */
+const pendingMails = new Map<string, number>();
+function sendNotificationMail(notificationId: string, delayMs = 0): void {
+  if (typeof window === "undefined") return;
+  window.clearTimeout(pendingMails.get(notificationId));
+  // Grouped notifications (one upload of many questions) mail once, after
+  // the last question of the batch has been added.
+  pendingMails.set(
+    notificationId,
+    window.setTimeout(() => {
+      pendingMails.delete(notificationId);
+      const n = getFromStorage<NotificationItem[]>("notifications", []).find((item) => item.id === notificationId);
+      if (!n || !n.recipients || n.recipients.length === 0) return;
+      const link = `${window.location.origin}/notifications`;
+      fetch("/api/notify-mail", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        keepalive: true,
+        body: JSON.stringify({
+          to: n.recipients,
+          subject: `[Exam Cell] ${n.title}`,
+          title: n.title,
+          message: n.description,
+          from: n.senderName || "",
+          subjectName: n.relatedTo || "",
+          link,
+        }),
+      })
+        .then(async (res) => {
+          const result = await res.json().catch(() => ({}));
+          if (!result?.sent) warnSyncOnce(`mail-${result?.reason || res.status}`, `Outlook mail not sent: ${result?.reason || res.status}`);
+        })
+        .catch((error) => warnSyncOnce("mail-network", `Outlook mail not sent: ${error?.message || error}`));
+    }, delayMs),
+  );
 }
 
 // ----------------- SUBJECTS CRUD -----------------
@@ -1842,48 +1980,250 @@ export const examStore = {
     // Supabase persistence happens in saveToStorage -> pushCollection("questions").
 
     if (!question.id) {
-      this.notifyQuestionAddition(resultQ.uploadedBy || "Faculty", resultQ.subject, 1);
+      this.notifyQuestionAddition(resultQ, 1);
     }
 
     this.recalculateSubjectStats();
     return resultQ;
   },
 
-  notifyQuestionAddition(uploadedBy: string, subject: string, countAdded = 1) {
-    const list = this.getNotifications();
-    const approverName = "Dr. T.J RAJU (HOD Viscom - hod.viscom@rathinam.in)";
-    const targetSub = (subject || "").trim().toLowerCase();
-    const existingIdx = list.findIndex(
-      (n) =>
-        n.status === "Unread" &&
-        n.title.toLowerCase().includes("question") &&
-        n.title.toLowerCase().includes(uploadedBy.toLowerCase()) &&
-        ((n.relatedTo || "").trim().toLowerCase() === targetSub ||
-          (targetSub.length > 3 && ((n.relatedTo || "").toLowerCase().includes(targetSub) || targetSub.includes((n.relatedTo || "").toLowerCase()))))
+  /**
+   * A staff member's own HOD and Dean: from their Staff & Faculty profile
+   * first, otherwise from the School -> Department hierarchy of the
+   * department given (the subject's department or the person's own).
+   */
+  getApproversFor(person: { email?: string; name?: string; department?: string; school?: string }): {
+    hod?: { name: string; email: string };
+    dean?: { name: string; email: string };
+    department?: string;
+    school?: string;
+  } {
+    const email = normEmail(person.email);
+    const name = cleanPersonName(person.name);
+    const faculty = this.getAllStaffFaculty().find(
+      (f) => (email && normEmail(f.email) === email) || (!email && name && cleanPersonName(f.name) === name),
     );
+    const departmentName = person.department || faculty?.department || "";
+    const schoolName = person.school || faculty?.school || "";
 
-    if (existingIdx !== -1) {
-      const currentDesc = list[existingIdx].description;
-      const match = currentDesc.match(/(\d+)\s+question/i);
-      const prevCount = match ? parseInt(match[1], 10) : 1;
-      const newTotal = prevCount + countAdded;
+    const candidates = departmentName
+      ? INSTITUTIONAL_HIERARCHY.flatMap((sc) =>
+          sc.departments
+            .filter((d) => sameDepartment(d.name, departmentName) || normDepartment(d.code) === normDepartment(departmentName))
+            .map((d) => ({ sc, d })),
+        )
+      : [];
+    const pick = candidates.find((c) => schoolName && sameDepartment(c.sc.name, schoolName)) || candidates[0];
+    let school: InstitutionalSchool | undefined = pick?.sc;
+    const department: InstitutionalDepartment | undefined = pick?.d;
+    if (!school && schoolName) school = INSTITUTIONAL_HIERARCHY.find((sc) => sameDepartment(sc.name, schoolName) || normDepartment(sc.code) === normDepartment(schoolName));
 
-      list[existingIdx].title = `New Questions Added by ${uploadedBy}`;
-      list[existingIdx].description = `${uploadedBy} added ${newTotal} question(s) for ${subject}. Routed to ${approverName} for HOD Approval.`;
-      list[existingIdx].timeAgo = "Just now";
-      list[existingIdx].exactTime = "Today at " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-      saveToStorage("notifications", list);
-      notifyUpdate();
-    } else {
-      this.saveNotification({
-        title: countAdded > 1 ? `New Questions Added by ${uploadedBy}` : `New Question Added by ${uploadedBy}`,
-        description: `${uploadedBy} added ${countAdded} question(s) for ${subject}. Routed to ${approverName} for HOD Approval.`,
-        type: "Approval",
-        priority: "High",
-        relatedTo: subject,
-        status: "Unread",
-      });
+    // A profile's own HOD / Dean is used only when it is for the same department.
+    const profileFits = faculty && (!person.department || sameDepartment(faculty.department, person.department));
+    const hod = profileFits && faculty?.hodEmail
+      ? { name: faculty.hodName || "HOD", email: normEmail(faculty.hodEmail) }
+      : department
+        ? { name: department.hodName, email: normEmail(department.hodEmail) }
+        : undefined;
+    const dean = profileFits && faculty?.deanEmail
+      ? { name: faculty.deanName || "Dean", email: normEmail(faculty.deanEmail) }
+      : school
+        ? { name: school.deanName, email: normEmail(school.deanEmail) }
+        : undefined;
+    return { hod, dean, department: department?.name || departmentName || undefined, school: school?.name || schoolName || undefined };
+  },
+
+  /**
+   * HOD / Dean review scope: true when `person` (a staff member, with the
+   * department of their subject) reports to `reviewer`. COE, Scrutinizer and
+   * a HOD / Dean whose email is not mapped to any department see everything.
+   */
+  isInReviewScope(reviewer: { email?: string; role?: string }, person: { email?: string; name?: string; department?: string; school?: string }): boolean {
+    if (reviewer.role !== "HOD" && reviewer.role !== "DEAN") return true;
+    const email = normEmail(reviewer.email);
+    if (!email || !this.isMappedApprover(reviewer)) return true;
+    if (normEmail(person.email) === email) return true;
+    const approvers = this.getApproversFor(person);
+    return reviewer.role === "HOD" ? approvers.hod?.email === email : approvers.dean?.email === email;
+  },
+
+  /** True when this HOD / Dean email is set for some department / school. */
+  isMappedApprover(reviewer: { email?: string; role?: string }): boolean {
+    const email = normEmail(reviewer.email);
+    if (!email) return false;
+    if (reviewer.role === "HOD") {
+      return INSTITUTIONAL_HIERARCHY.some((sc) => sc.departments.some((d) => normEmail(d.hodEmail) === email)) || this.getAllStaffFaculty().some((f) => normEmail(f.hodEmail) === email);
     }
+    if (reviewer.role === "DEAN") {
+      return INSTITUTIONAL_HIERARCHY.some((sc) => normEmail(sc.deanEmail) === email) || this.getAllStaffFaculty().some((f) => normEmail(f.deanEmail) === email);
+    }
+    return false;
+  },
+
+  /**
+   * Create (or, with `groupKey`, add to) a notification for specific people.
+   * The sender never gets their own notification. With `mail`, the same
+   * notification is also sent to the recipients' Outlook inbox.
+   */
+  notify(input: {
+    title: string;
+    description: string;
+    to?: (NotifyPerson | string | undefined | null)[];
+    roles?: string[];
+    type?: string;
+    priority?: NotificationItem["priority"];
+    relatedTo?: string;
+    mail?: boolean;
+    groupKey?: string;
+    /** For grouped notifications: builds title/description from the new total. */
+    group?: (count: number) => { title: string; description: string };
+    count?: number;
+  }): NotificationItem | null {
+    const me = authStore.getCurrentUser();
+    const sender = normEmail(me.email);
+    const recipients = Array.from(
+      new Set(
+        (input.to || [])
+          .map((p) => normEmail(typeof p === "string" ? p : p?.email))
+          .filter((e) => e && e.includes("@") && e !== sender),
+      ),
+    );
+    const roles = (input.roles || []).filter((r) => r !== me.role || recipients.length > 0);
+    if (recipients.length === 0 && roles.length === 0) return null;
+
+    const raw = getFromStorage<NotificationItem[]>("notifications", defaultNotifications);
+    const now = new Date();
+    const stamp = {
+      timeAgo: "Just now",
+      exactTime: "Today at " + now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+      createdAt: now.toISOString(),
+    };
+
+    if (input.groupKey) {
+      const idx = raw.findIndex(
+        (n) =>
+          n.groupKey === input.groupKey &&
+          (n.readBy || []).length === 0 &&
+          n.createdAt &&
+          now.getTime() - Date.parse(n.createdAt) < 6 * 60 * 60 * 1000,
+      );
+      if (idx !== -1) {
+        const count = (raw[idx].count || 1) + (input.count || 1);
+        const text = input.group ? input.group(count) : { title: input.title, description: input.description };
+        raw[idx] = {
+          ...raw[idx],
+          ...text,
+          ...stamp,
+          count,
+          recipients: Array.from(new Set([...(raw[idx].recipients || []), ...recipients])),
+          hiddenFor: [],
+        };
+        const merged = raw.splice(idx, 1)[0];
+        raw.unshift(merged);
+        saveToStorage("notifications", raw.slice(0, 400));
+        if (input.mail) sendNotificationMail(merged.id, 5000);
+        return merged;
+      }
+    }
+
+    const count = input.count || 1;
+    const text = input.groupKey && input.group ? input.group(count) : { title: input.title, description: input.description };
+    const item: NotificationItem = {
+      id: `notif-${now.getTime()}-${Math.random().toString(36).slice(2, 8)}`,
+      ...text,
+      type: input.type || "Approval",
+      priority: input.priority || "High",
+      relatedTo: input.relatedTo || "General",
+      status: "Unread",
+      recipients,
+      recipientRoles: roles,
+      senderEmail: sender || undefined,
+      senderName: me.name,
+      readBy: [],
+      hiddenFor: [],
+      groupKey: input.groupKey,
+      count,
+      ...stamp,
+    };
+    raw.unshift(item);
+    saveToStorage("notifications", raw.slice(0, 400));
+    if (input.mail) sendNotificationMail(item.id, input.groupKey ? 5000 : 0);
+    return item;
+  },
+
+  notifyQuestionAddition(q: Pick<QuestionItem, "uploadedBy" | "email" | "subject" | "department" | "school" | "uploadedOnBehalfBy">, countAdded = 1) {
+    const uploadedBy = q.uploadedBy || "Faculty";
+    const subject = q.subject || "General";
+    const approvers = this.getApproversFor({ email: q.email, name: uploadedBy, department: q.department, school: q.school });
+    const by = q.uploadedOnBehalfBy ? `${q.uploadedOnBehalfBy} (for ${uploadedBy})` : uploadedBy;
+    const route = [approvers.hod && `${approvers.hod.name} (HOD)`, approvers.dean && `${approvers.dean.name} (Dean)`].filter(Boolean).join(" and ");
+    this.notify({
+      title: `New Question Added by ${uploadedBy}`,
+      description: `${by} added a question for ${subject}.`,
+      to: [approvers.hod, approvers.dean],
+      roles: approvers.hod || approvers.dean ? [] : ["COE"],
+      relatedTo: subject,
+      mail: true,
+      groupKey: `questions:${normEmail(q.email) || cleanPersonName(uploadedBy)}:${subject.trim().toLowerCase()}`,
+      count: countAdded,
+      group: (count) => ({
+        title: count > 1 ? `New Questions Added by ${uploadedBy}` : `New Question Added by ${uploadedBy}`,
+        description: `${by} added ${count} question(s) for ${subject}${approvers.department ? ` (${approvers.department})` : ""}.${route ? ` Pending verification by ${route}.` : " Pending HOD verification."}`,
+      }),
+    });
+  },
+
+  /**
+   * After a HOD / Dean / COE acts on questions: tell each uploader about
+   * their own questions, and the next approver in their chain.
+   */
+  notifyQuestionReview(questions: QuestionItem[], stage: "HOD" | "DEAN" | "COE", reviewerName: string) {
+    const groups = new Map<string, QuestionItem[]>();
+    questions.forEach((q) => {
+      const key = `${normEmail(q.email) || cleanPersonName(q.uploadedBy)}|${(q.subject || "").toLowerCase()}`;
+      groups.set(key, [...(groups.get(key) || []), q]);
+    });
+    groups.forEach((items) => {
+      const first = items[0];
+      const subject = first.subject || "General";
+      const count = items.length;
+      const approvers = this.getApproversFor({ email: first.email, name: first.uploadedBy, department: first.department, school: first.school });
+      const staff = { email: first.email, name: first.uploadedBy };
+      if (stage === "HOD") {
+        this.notify({
+          title: `HOD verified ${count} question(s) - Pending Dean Approval`,
+          description: `${reviewerName} (HOD) verified ${count} question(s) of ${first.uploadedBy || "the faculty"} for ${subject}. Awaiting your approval.`,
+          to: [approvers.dean],
+          roles: approvers.dean ? [] : ["DEAN"],
+          relatedTo: subject,
+          mail: true,
+        });
+        this.notify({
+          title: `Your questions were verified by the HOD`,
+          description: `${reviewerName} (HOD) verified ${count} of your question(s) for ${subject}. They are now with the Dean.`,
+          to: [staff],
+          relatedTo: subject,
+          priority: "Medium",
+        });
+      } else if (stage === "DEAN") {
+        this.notify({
+          title: `Dean approved ${count} question(s)`,
+          description: `${reviewerName} (Dean) approved ${count} question(s) of ${first.uploadedBy || "the faculty"} for ${subject}. Sent to the Scrutinizer.`,
+          to: [staff, approvers.hod],
+          roles: ["SCRUTINIZER"],
+          relatedTo: subject,
+          priority: "Medium",
+        });
+      } else {
+        this.notify({
+          title: `COE final approval - ${subject}`,
+          description: `${reviewerName} (COE) gave final approval to ${count} question(s) of ${first.uploadedBy || "the faculty"} for ${subject}. Ready for the question paper.`,
+          to: [staff, approvers.hod, approvers.dean],
+          relatedTo: subject,
+          priority: "Medium",
+        });
+      }
+    });
   },
 
   deleteQuestion(id: number | string): void {
@@ -1963,15 +2303,8 @@ export const examStore = {
     list.unshift(newUpload);
     saveToStorage("uploads", list);
 
-    // Auto-generate HOD Approval Notification
-    this.saveNotification({
-      title: `New Questions Uploaded by ${newUpload.uploadedBy}`,
-      description: `${newUpload.uploadedBy} uploaded ${newUpload.totalQuestions} question(s) in batch "${newUpload.name}" for ${newUpload.subject}. Pending HOD Approval.`,
-      type: "Approval",
-      priority: "High",
-      relatedTo: newUpload.subject,
-      status: "Unread",
-    });
+    // The uploaded questions themselves notify the uploader's HOD and Dean
+    // (saveQuestion -> notifyQuestionAddition), so no second notice here.
     return newUpload;
   },
   deleteUpload(id: number | string): void {
@@ -1998,133 +2331,35 @@ export const examStore = {
   },
 
   // ----------------- NOTIFICATIONS CRUD -----------------
-  getNotifications(): NotificationItem[] {
+  /**
+   * The signed-in user's own notifications (synced through Supabase): a HOD
+   * or Dean sees only requests from their own staff, a staff member only
+   * what their own HOD / Dean did with their work. Read status is per user.
+   */
+  getNotifications(user?: { email?: string; role?: string }): NotificationItem[] {
+    const viewer = user || authStore.getCurrentUser();
+    const email = normEmail(viewer.email);
     const rawList = getFromStorage<NotificationItem[]>("notifications", defaultNotifications);
-
-    // Collect all valid active subject names and codes from subjects and syllabus units
-    const activeSubjects = this.getSubjects();
-    const activeUnits = this.getUnits();
-    const activeSubjectNames = new Set<string>();
-
-    activeSubjects.forEach((s) => {
-      if (s.name) activeSubjectNames.add(s.name.trim().toLowerCase());
-      if (s.code) activeSubjectNames.add(s.code.trim().toLowerCase());
-    });
-    activeUnits.forEach((u) => {
-      if (u.subject) activeSubjectNames.add(u.subject.trim().toLowerCase());
-    });
-
-    const deletedSubjects = getFromStorage<string[]>("deleted_subjects", []).map((s) => s.trim().toLowerCase());
-    const dismissedBatches = this.getDismissedBatches().map((b) => b.trim().toLowerCase());
-
-    const isDeletedOrOrphaned = (n: NotificationItem): boolean => {
+    const deletedSubjects = getFromStorage<string[]>("deleted_subjects", []).map((s) => s.trim().toLowerCase()).filter(Boolean);
+    const dismissedBatches = this.getDismissedBatches().map((b) => b.trim().toLowerCase()).filter(Boolean);
+    const isRemovedSubject = (n: NotificationItem) => {
       const rel = (n.relatedTo || "").trim().toLowerCase();
-      const title = (n.title || "").toLowerCase();
-      const desc = (n.description || "").toLowerCase();
-
-      // System / Generic / Administrative notifications are always kept
-      const genericKeys = ["general", "system", "coe", "all", "admin", "broadcast", "hod", "faculty", "dean"];
-      if (genericKeys.includes(rel)) return false;
-
-      // 1. Explicitly check if in deleted_subjects blacklist
-      for (const del of deletedSubjects) {
-        if (!del) continue;
-        if (rel === del || rel.includes(del) || del.includes(rel) || title.includes(del) || desc.includes(del)) {
-          return true;
-        }
-      }
-
-      // 2. Explicitly check if in dismissed batches
-      for (const b of dismissedBatches) {
-        if (!b) continue;
-        if (rel === b || rel.includes(b) || b.includes(rel) || title.includes(b) || desc.includes(b)) {
-          return true;
-        }
-      }
-
-      // 3. Specifically clean up Rotoscopy & Keying if no longer an active subject
-      if (
-        (rel.includes("rotoscopy") || title.includes("rotoscopy") || desc.includes("rotoscopy")) &&
-        ![...activeSubjectNames].some((name) => name.includes("rotoscopy"))
-      ) {
-        return true;
-      }
-
-      // 4. If active subjects catalog is populated, purge notifications for subjects that no longer exist anywhere
-      if (
-        activeSubjectNames.size > 0 &&
-        (n.type === "Approval" || n.type === "Bulk Upload" || n.type === "Question Bank" || n.type === "Verify Questions")
-      ) {
-        const matchesActive = [...activeSubjectNames].some(
-          (name) => rel === name || rel.includes(name) || name.includes(rel)
-        );
-        if (!matchesActive) {
-          return true;
-        }
-      }
-
-      return false;
+      if (!rel || ["general", "system", "coe", "all", "admin", "broadcast", "hod", "faculty", "dean"].includes(rel)) return false;
+      return [...deletedSubjects, ...dismissedBatches].some((d) => rel === d || (d.length > 3 && (rel.includes(d) || d.includes(rel))));
     };
 
-    // Filter out all deleted and orphaned notifications
-    const validNotifications = rawList.filter((n) => !isDeletedOrOrphaned(n));
-
-    // Auto-persist cleaned list if any deleted notifications were pruned
-    if (validNotifications.length !== rawList.length) {
-      saveToStorage("notifications", validNotifications);
-    }
-
-    // Consolidate duplicate question notifications by user & subject
-    const map = new Map<string, NotificationItem>();
-    const consolidated: NotificationItem[] = [];
-
-    validNotifications.forEach((n) => {
-      const isQuestionAdded =
-        n.title &&
-        /New Questions?\s+(Added|Uploaded)\s+by/i.test(n.title);
-
-      if (isQuestionAdded) {
-        const uploader = n.title.replace(/New Questions?\s+(Added|Uploaded)\s+by\s*/i, "").trim();
-        const key = `${uploader.toLowerCase()}_${(n.relatedTo || "").toLowerCase()}_${n.status}`;
-
-        const countMatch = n.description.match(/(\d+)\s+question/i);
-        const thisCount = countMatch ? parseInt(countMatch[1], 10) : 1;
-
-        if (map.has(key)) {
-          const existing = map.get(key)!;
-          const match = existing.description.match(/(\d+)\s+question/i);
-          const prevCount = match ? parseInt(match[1], 10) : 1;
-          const updatedCount = prevCount + thisCount;
-
-          existing.title = `New Questions Added by ${uploader}`;
-          const approverMatch = existing.description.match(/Routed to\s+([^\.]+)\s+for HOD Approval/i);
-          const routingText = approverMatch
-            ? ` Routed to ${approverMatch[1]} for HOD Approval.`
-            : " Pending HOD Approval.";
-          existing.description = `${uploader} added ${updatedCount} question(s) for ${existing.relatedTo}.${routingText}`;
-          existing.exactTime = n.exactTime || existing.exactTime;
-          existing.timeAgo = "Just now";
-        } else {
-          const itemCopy = {
-            ...n,
-            title: `New Questions Added by ${uploader}`,
-            description:
-              n.description.includes("added") || n.description.includes("uploaded")
-                ? n.description
-                : `${uploader} added ${thisCount} question(s) for ${n.relatedTo}. Pending HOD Approval.`,
-          };
-          map.set(key, itemCopy);
-          consolidated.push(itemCopy);
-        }
-      } else {
-        consolidated.push(n);
-      }
-    });
-
-    return consolidated;
+    return rawList
+      .filter((n) => n && isNotificationForUser(n, viewer) && !isRemovedSubject(n))
+      .map((n) => {
+        const targeted = (n.recipients?.length || 0) + (n.recipientRoles?.length || 0) > 0;
+        const status: NotificationItem["status"] = targeted ? ((n.readBy || []).includes(email) ? "Read" : "Unread") : n.status;
+        return { ...n, status, timeAgo: notificationTimeAgo(n.createdAt) || n.timeAgo };
+      })
+      .sort((a, b) => (Date.parse(b.createdAt || "") || 0) - (Date.parse(a.createdAt || "") || 0));
   },
+  /** Low-level add / edit (kept for older callers). New code uses notify(). */
   saveNotification(notif: Partial<NotificationItem> & { id?: string }): NotificationItem {
-    const list = this.getNotifications();
+    const list = getFromStorage<NotificationItem[]>("notifications", defaultNotifications);
     if (notif.id) {
       const idx = list.findIndex((n) => n.id === notif.id);
       if (idx !== -1) {
@@ -2133,8 +2368,10 @@ export const examStore = {
         return list[idx];
       }
     }
+    const me = authStore.getCurrentUser();
+    const now = new Date();
     const newNotif: NotificationItem = {
-      id: notif.id || `notif-${Date.now()}`,
+      id: notif.id || `notif-${now.getTime()}-${Math.random().toString(36).slice(2, 8)}`,
       title: notif.title || "New System Notice",
       description: notif.description || "",
       type: notif.type || "System",
@@ -2142,41 +2379,59 @@ export const examStore = {
       relatedTo: notif.relatedTo || "General",
       relatedSub: notif.relatedSub,
       timeAgo: "Just now",
-      exactTime: "Today at " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+      exactTime: "Today at " + now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
       status: notif.status || "Unread",
+      recipients: (notif.recipients || []).map(normEmail).filter(Boolean),
+      recipientRoles: notif.recipientRoles || [],
+      senderEmail: notif.senderEmail || normEmail(me.email) || undefined,
+      senderName: notif.senderName || me.name,
+      readBy: [],
+      hiddenFor: [],
+      createdAt: now.toISOString(),
     };
     list.unshift(newNotif);
-    saveToStorage("notifications", list);
+    saveToStorage("notifications", list.slice(0, 400));
     return newNotif;
   },
+  /** Removes a notification from the signed-in user's own list only. */
   deleteNotification(id: string): void {
+    const me = authStore.getCurrentUser();
+    const email = normEmail(me.email);
     const raw = getFromStorage<NotificationItem[]>("notifications", defaultNotifications);
-    const target = raw.find((n) => n.id === id);
-    let updated: NotificationItem[];
-    if (target && target.title && /New Questions?\s+(Added|Uploaded)\s+by/i.test(target.title)) {
-      const uploader = target.title.replace(/New Questions?\s+(Added|Uploaded)\s+by\s*/i, "").trim().toLowerCase();
-      const subject = (target.relatedTo || "").trim().toLowerCase();
-      updated = raw.filter((n) => {
-        if (n.id === id) return false;
-        if (n.title && /New Questions?\s+(Added|Uploaded)\s+by/i.test(n.title)) {
-          const up = n.title.replace(/New Questions?\s+(Added|Uploaded)\s+by\s*/i, "").trim().toLowerCase();
-          const sub = (n.relatedTo || "").trim().toLowerCase();
-          if (up === uploader && sub === subject) return false;
-        }
-        return true;
-      });
-    } else {
-      updated = raw.filter((n) => n.id !== id);
-    }
+    const updated = raw
+      .map((n) => {
+        if (n.id !== id) return n;
+        const targeted = (n.recipients?.length || 0) + (n.recipientRoles?.length || 0) > 0;
+        if (!targeted || !email) return null;
+        return { ...n, hiddenFor: Array.from(new Set([...(n.hiddenFor || []), email])) };
+      })
+      .filter(Boolean) as NotificationItem[];
     saveToStorage("notifications", updated);
     notifyUpdate();
   },
-  markAllNotificationsRead(): void {
-    const list = this.getNotifications().map((n) => ({
-      ...n,
-      status: "Read" as const,
-    }));
-    saveToStorage("notifications", list);
+  markNotificationRead(id: string): void {
+    this.markAllNotificationsRead([id]);
+  },
+  /** Marks the signed-in user's notifications read (for them only). */
+  markAllNotificationsRead(ids?: string[]): void {
+    const me = authStore.getCurrentUser();
+    const email = normEmail(me.email);
+    const only = ids ? new Set(ids) : null;
+    let changed = false;
+    const raw = getFromStorage<NotificationItem[]>("notifications", defaultNotifications).map((n) => {
+      if ((only && !only.has(n.id)) || !isNotificationForUser(n, me)) return n;
+      const targeted = (n.recipients?.length || 0) + (n.recipientRoles?.length || 0) > 0;
+      if (!targeted) {
+        if (n.status === "Read") return n;
+        changed = true;
+        return { ...n, status: "Read" as const };
+      }
+      if (!email || (n.readBy || []).includes(email)) return n;
+      changed = true;
+      return { ...n, readBy: [...(n.readBy || []), email] };
+    });
+    if (!changed) return;
+    saveToStorage("notifications", raw);
     notifyUpdate();
   },
   clearNotificationsForSubject(subjectName: string): void {
@@ -2228,6 +2483,7 @@ export const examStore = {
       priority: "Medium",
       relatedTo: newMsg.recipientRole,
       status: "Unread",
+      recipientRoles: newMsg.recipientRole === "All" ? ["STAFF", "HOD", "DEAN", "COE", "SCRUTINIZER"] : [newMsg.recipientRole],
     });
 
     notifyUpdate();
@@ -2323,13 +2579,14 @@ export const examStore = {
       correctionAt: at,
       correctionHistory: [...(current.correctionHistory || []), entry],
     });
-    this.saveNotification({
+    // Only the uploader (and their HOD, when a Dean / COE sends it back).
+    const approvers = this.getApproversFor({ email: current.email, name: current.uploadedBy, department: current.department, school: current.school });
+    this.notify({
       title: `Correction requested: ${current.subject}`,
       description: `${reviewer.name} (${reviewer.role}) returned a question to ${current.uploadedBy || "the faculty"}: "${entry.note}"`,
-      type: "Approval",
-      priority: "High",
+      to: [{ email: current.email, name: current.uploadedBy }, reviewer.role === "HOD" ? null : approvers.hod],
       relatedTo: current.subject,
-      status: "Unread",
+      mail: true,
     });
     this.logActivity(`${reviewer.role} returned a question for correction`, "Approval Pipeline", `Question ${current.code || current.id}: ${entry.note}`, reviewer.name);
     notifyUpdate();
@@ -2358,13 +2615,14 @@ export const examStore = {
       correctionAt: undefined,
       correctionHistory: history,
     });
-    this.saveNotification({
+    const approvers = this.getApproversFor({ email: current.email, name: current.uploadedBy, department: current.department, school: current.school });
+    this.notify({
       title: `Corrected question resubmitted: ${current.subject}`,
       description: `${by} corrected a question returned by ${current.correctionBy || "the reviewer"} (${current.correctionRole || "reviewer"}). It is back for HOD verification.`,
-      type: "Approval",
-      priority: "Medium",
+      to: [approvers.hod, approvers.dean],
+      roles: approvers.hod || approvers.dean ? [] : ["COE"],
       relatedTo: current.subject,
-      status: "Unread",
+      mail: true,
     });
     this.logActivity("Corrected question resubmitted", "Approval Pipeline", `Question ${current.code || current.id}`, by);
     notifyUpdate();
@@ -3109,6 +3367,18 @@ export const examStore = {
     };
     list.unshift(savedItem);
     saveToStorage("syllabus_approvals", list);
+    if (savedItem.staffStatus !== "Draft") {
+      const approvers = this.getApproversFor({ email: savedItem.submitterEmail, name: savedItem.submittedBy, department: savedItem.department });
+      const by = savedItem.uploadedOnBehalfBy ? `${savedItem.uploadedOnBehalfBy} (for ${savedItem.submittedBy})` : savedItem.submittedBy;
+      this.notify({
+        title: `Syllabus submitted: ${savedItem.courseCode} ${savedItem.courseName}`,
+        description: `${by} submitted the syllabus for ${savedItem.courseCode} - ${savedItem.courseName} (${savedItem.department}, ${savedItem.semester}). Pending HOD verification.`,
+        to: [approvers.hod, approvers.dean],
+        roles: approvers.hod || approvers.dean ? [] : ["COE"],
+        relatedTo: savedItem.courseName,
+        mail: true,
+      });
+    }
     notifyUpdate();
     return savedItem;
   },
@@ -3117,10 +3387,42 @@ export const examStore = {
     const list = this.getSyllabusApprovals();
     const idx = list.findIndex((a) => a.id === id);
     if (idx === -1) return null;
+    const before = list[idx];
     list[idx] = { ...list[idx], ...updates };
     saveToStorage("syllabus_approvals", list);
+    this.notifySyllabusChange(before, list[idx]);
     notifyUpdate();
     return list[idx];
+  },
+
+  /** Tells the submitter (and the next approver) when their syllabus moves on. */
+  notifySyllabusChange(before: SyllabusApprovalItem, after: SyllabusApprovalItem): void {
+    const staff = { email: after.submitterEmail, name: after.submittedBy };
+    const approvers = this.getApproversFor({ email: after.submitterEmail, name: after.submittedBy, department: after.department });
+    const course = `${after.courseCode} - ${after.courseName}`;
+    const base = { relatedTo: after.courseName, priority: "Medium" as const };
+    const changed = (key: keyof SyllabusApprovalItem, value: string) => before[key] !== value && after[key] === value;
+
+    if (changed("hodStatus", "Approved")) {
+      this.notify({ ...base, priority: "High", title: `Syllabus verified by HOD: ${after.courseCode}`, description: `${after.hodName || "The HOD"} verified the syllabus of ${after.submittedBy} for ${course}. Awaiting your approval.`, to: [approvers.dean], roles: approvers.dean ? [] : ["DEAN"], mail: true });
+      this.notify({ ...base, title: `Your syllabus was verified by the HOD`, description: `${after.hodName || "The HOD"} verified your syllabus for ${course}. It is now with the Dean.`, to: [staff] });
+    }
+    if (changed("deanStatus", "Approved")) {
+      this.notify({ ...base, title: `Syllabus approved by Dean: ${after.courseCode}`, description: `${after.deanName || "The Dean"} approved the syllabus of ${after.submittedBy} for ${course}. Sent to the Scrutinizer.`, to: [staff, approvers.hod], roles: ["SCRUTINIZER"] });
+    }
+    if (changed("coeStatus", "Approved")) {
+      this.notify({ ...base, title: `Syllabus final approval: ${after.courseCode}`, description: `${after.coeName || "The COE"} gave final approval to the syllabus for ${course}.`, to: [staff, approvers.hod, approvers.dean] });
+    }
+    const rejectedBy = changed("hodStatus", "Revision_Requested")
+      ? "HOD"
+      : changed("deanStatus", "Revision_Requested")
+        ? "Dean"
+        : changed("status", "Revision_Requested") || changed("status", "Rejected")
+          ? "COE"
+          : "";
+    if (rejectedBy) {
+      this.notify({ ...base, priority: "High", title: `Syllabus returned by ${rejectedBy}: ${after.courseCode}`, description: `Your syllabus for ${course} was returned by the ${rejectedBy}.${after.remarks ? ` Remarks: ${after.remarks}` : ""}`, to: [staff, rejectedBy === "HOD" ? null : approvers.hod], mail: true });
+    }
   },
 
   deleteSyllabusApproval(id: string): void {
@@ -3226,6 +3528,7 @@ export const examStore = {
     let count = 0;
     const idSet = new Set(ids.map(String));
     let lastSubject = "Viscom & VFX";
+    const reviewed: QuestionItem[] = [];
     list.forEach((q) => {
       if (idSet.has(String(q.id))) {
         q.status = "Verified";
@@ -3235,6 +3538,7 @@ export const examStore = {
         q.aiScore = Math.floor(Math.random() * 6) + 94;
         q.aiRemarks = "Verified by HOD & AI Quality Engine. Approved for Dean Review.";
         lastSubject = q.subject || lastSubject;
+        reviewed.push(q);
         count++;
       }
     });
@@ -3245,14 +3549,7 @@ export const examStore = {
         "Approval Pipeline",
         `Question IDs: ${ids.slice(0, 5).join(", ")}`
       );
-      this.saveNotification({
-        title: `HOD Verification Complete - Pending Dean Approval`,
-        description: `${verifierName} (HOD) verified ${count} question(s) for ${lastSubject}. Awaiting Dean Academic Affairs approval.`,
-        type: "Approval",
-        priority: "High",
-        relatedTo: lastSubject,
-        status: "Unread",
-      });
+      this.notifyQuestionReview(reviewed, "HOD", verifierName);
       this.recalculateSubjectStats();
       notifyUpdate();
     }
@@ -3264,6 +3561,7 @@ export const examStore = {
     let count = 0;
     const idSet = new Set(ids.map(String));
     let lastSubject = "Viscom & VFX";
+    const reviewed: QuestionItem[] = [];
     list.forEach((q) => {
       if (idSet.has(String(q.id))) {
         q.status = "Approved";
@@ -3274,6 +3572,7 @@ export const examStore = {
         q.scrutinyForwarded = undefined;
         q.scrutinyRemarks = undefined;
         lastSubject = q.subject || lastSubject;
+        reviewed.push(q);
         count++;
       }
     });
@@ -3284,14 +3583,7 @@ export const examStore = {
         "Approval Pipeline",
         `Question IDs: ${ids.slice(0, 5).join(", ")}`
       );
-      this.saveNotification({
-        title: `Dean Approval Complete - Sent to Scrutinizer`,
-        description: `${verifierName} (Dean) approved ${count} question(s) for ${lastSubject}. They are now with the Scrutinizer; the COE receives them once cleared.`,
-        type: "Approval",
-        priority: "High",
-        relatedTo: lastSubject,
-        status: "Unread",
-      });
+      this.notifyQuestionReview(reviewed, "DEAN", verifierName);
       this.recalculateSubjectStats();
       notifyUpdate();
     }
@@ -3303,6 +3595,7 @@ export const examStore = {
     let count = 0;
     const idSet = new Set(ids.map(String));
     let lastSubject = "Viscom & VFX";
+    const reviewed: QuestionItem[] = [];
     list.forEach((q) => {
       // Workflow: Dean -> Scrutinizer -> COE. Only questions the Scrutinizer has
       // cleared can receive the COE's final approval.
@@ -3312,6 +3605,7 @@ export const examStore = {
         q.verifiedRole = "COE";
         q.aiRemarks = "Final Sign-off by Controller of Examinations. Question Bank finalized for Exam Paper Printing.";
         lastSubject = q.subject || lastSubject;
+        reviewed.push(q);
         count++;
       }
     });
@@ -3322,14 +3616,7 @@ export const examStore = {
         "Approval Pipeline",
         `Subject: ${lastSubject} | Question IDs: ${ids.slice(0, 5).join(", ")}`
       );
-      this.saveNotification({
-        title: `COE Final Approval Complete - Ready for Exam Paper Printing`,
-        description: `${verifierName} (COE) completed final sign-off for ${count} question(s) in ${lastSubject}. Ready in Question Bank and Print Paper.`,
-        type: "Approval",
-        priority: "High",
-        relatedTo: lastSubject,
-        status: "Unread",
-      });
+      this.notifyQuestionReview(reviewed, "COE", verifierName);
       this.recalculateSubjectStats();
       notifyUpdate();
     }
@@ -3534,7 +3821,7 @@ export const examStore = {
   /** Pull questions and syllabus approvals shared by all users of the pipeline. */
   async syncApprovalCollections(): Promise<void> {
     if (!isSupabaseConfigured()) return;
-    await Promise.all([pullCollection("questions"), pullCollection("syllabus_approvals"), pullCollection("subject_master")]);
+    await Promise.all([pullCollection("questions"), pullCollection("syllabus_approvals"), pullCollection("subject_master"), pullCollection("notifications")]);
   },
 
   /**

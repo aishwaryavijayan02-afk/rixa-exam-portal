@@ -48,6 +48,7 @@ import PortalFooter from "../components/PortalFooter";
 import { confirmDialog } from "../components/ConfirmDialog";
 import PortalHeader from "../components/PortalHeader";
 import QuestionCorrectionPanel from "../components/QuestionCorrectionPanel";
+import MyNotificationsPanel from "../components/MyNotificationsPanel";
 
 type ApprovalRole = "staff" | "hod" | "dean" | "scrutinizer" | "coe";
 
@@ -201,8 +202,10 @@ export default function NotificationsApprovalPage() {
       });
     }
 
-    // For HOD / Dean / COE: show all syllabi in department / institutional pipeline
-    return approvalList;
+    // HOD / Dean: only syllabi of their own staff. COE / Scrutinizer: all.
+    return approvalList.filter((item) =>
+      examStore.isInReviewScope(currentUser, { email: item.submitterEmail, name: item.submittedBy, department: item.department }),
+    );
   }, [approvalList, currentUser, staffSubjectInfo]);
 
   // Statistics calculation for all 4 roles based on user's visible syllabus scope
@@ -531,6 +534,9 @@ export default function NotificationsApprovalPage() {
               gap: "18px",
             }}
           >
+            {/* This user's own notifications (staff <-> their own HOD / Dean) */}
+            <MyNotificationsPanel currentUser={currentUser} />
+
             {/* Questions a reviewer marked wrong and sent back to this user (shown only when there are any) */}
             <QuestionCorrectionPanel
               mode="faculty"

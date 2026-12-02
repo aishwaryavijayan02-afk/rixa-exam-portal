@@ -734,14 +734,19 @@ export default function StaffFacultyPage() {
 
   const handleSendNotice = (fac: StaffFacultyItem) => {
     const sub = fac.assignedSubjects[0] || "General";
-    examStore.saveNotification({
+    const sent = examStore.notify({
       title: `Submission Reminder: ${sub}`,
-      description: `Official review notice dispatched to ${fac.name} (${fac.designation}) regarding syllabus and question bank deadlines.`,
+      description: `Official review notice to ${fac.name} (${fac.designation}) regarding syllabus and question bank deadlines.`,
       type: "Broadcast",
       priority: "High",
       relatedTo: sub,
-      status: "Unread",
+      to: [{ email: fac.email, name: fac.name }],
+      mail: true,
     });
+    if (!sent) {
+      showToast(`${fac.name} has no email ID in the directory, so the notice was not sent.`, "danger");
+      return;
+    }
     showToast(`Notice sent successfully to ${fac.name}!`);
   };
 
