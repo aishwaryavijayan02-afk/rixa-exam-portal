@@ -216,11 +216,34 @@ export function parseStaffNameFromEmail(rawEmail: string): string {
  * hod@ / hod.viscom@ -> HOD, dean@ -> DEAN, coe@ -> COE,
  * scrutinizer@ -> SCRUTINIZER, everyone else (staff@, faculty) -> STAFF.
  */
+/**
+ * Admin (full COE access: every page, every change) is given ONLY to these
+ * two logins. Any other address - including coe.<name>@ - is not an admin.
+ */
+export const ADMIN_EMAILS = ["coe@rathinam.in", "rixa@rathinam.in"];
+
+export function isAdminEmail(email: string | undefined | null): boolean {
+  let clean = (email || "").trim().toLowerCase();
+  if (clean && !clean.includes("@")) clean = `${clean}@rathinam.in`;
+  return ADMIN_EMAILS.includes(clean);
+}
+
+/** The RIXA admin login (rixa@rathinam.in). */
+export const ADMIN_USER: AuthUser = {
+  id: "usr-rixa-admin",
+  name: "RIXA Admin",
+  email: "rixa@rathinam.in",
+  role: "COE",
+  roleTitle: "Administrator (Full Access)",
+  department: "Exam Cell Office",
+  avatarBg: "#7c4a1e",
+};
+
 export function roleFromEmail(emailInput: string): UserRole {
+  if (isAdminEmail(emailInput)) return "COE";
   const handle = emailInput.trim().toLowerCase().split("@")[0];
   if (/^hod\b|^hod[._-]/.test(handle) || handle === "hod") return "HOD";
   if (/^dean\b|^dean[._-]/.test(handle) || handle === "dean") return "DEAN";
-  if (/^coe\b|^coe[._-]/.test(handle) || handle === "coe") return "COE";
   if (handle.startsWith("scrutin")) return "SCRUTINIZER";
   return "STAFF";
 }
@@ -235,7 +258,6 @@ export async function authenticateUser(
 
   if (!cleanEmail) return { user: null, error: "Please enter your email." };
   if (!cleanPassword) return { user: null, error: "Please enter your password." };
-  if (!selectedRole) selectedRole = roleFromEmail(cleanEmail);
 
   // "vignesh" is accepted as "vignesh@rathinam.in".
   if (!cleanEmail.includes("@")) cleanEmail = `${cleanEmail}@rathinam.in`;
@@ -246,6 +268,9 @@ export async function authenticateUser(
   if (cleanPassword.toLowerCase() !== `${handle}@123`) {
     return { user: null, error: "Invalid email or password." };
   }
+  // The role always comes from the email; COE (admin) only for ADMIN_EMAILS.
+  selectedRole = roleFromEmail(cleanEmail);
+  if (cleanEmail === ADMIN_USER.email) return { user: { ...ADMIN_USER }, error: null };
 
   const preset = PRESET_USERS[selectedRole];
   // The role's own common address (staff@, hod@, dean@, coe@, scrutinizer@):
@@ -408,11 +433,23 @@ const STORAGE_KEY = "exam_cell_auth_user";
 
 export const authStore = {
   getCurrentUser(): AuthUser {
-    if (typeof window === "undefined") return PRESET_USERS.COE;
+    // Not signed in: no admin rights (the AuthGate sends the visitor to login).
+    if (typeof window === "undefined") return PRESET_USERS.STAFF;
     try {
       const stored = localStorage.getItem(STORAGE_KEY);
       if (stored) {
         const parsed = JSON.parse(stored);
+        // Admin (COE) access only for ADMIN_EMAILS: an older session that
+        // got COE any other way (old role switch, coe.<name>@) is taken back
+        // to the role of its own email. Never upgrades a role.
+        if (parsed && parsed.role === "COE" && !isAdminEmail(parsed.email)) {
+          const role = parsed.email ? roleFromEmail(parsed.email) : "STAFF";
+          parsed.role = role;
+          parsed.roleTitle = PRESET_USERS[role as UserRole].roleTitle;
+          try {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(parsed));
+          } catch (e) {}
+        }
         if (parsed && parsed.role) {
           if (parsed.name && (/Mr\.\/Ms/i.test(parsed.name) || parsed.name.startsWith("Mr./Ms"))) {
             const reParsed = parseStaffNameFromEmail(parsed.email || parsed.name);
@@ -462,7 +499,18 @@ export const authStore = {
     } catch (e) {
       console.error("Auth storage read error:", e);
     }
-    return PRESET_USERS.COE;
+    return PRESET_USERS.STAFF;
+  },
+
+  /** True when someone has signed in on this browser. */
+  hasSession(): boolean {
+    if (typeof window === "undefined") return false;
+    try {
+      const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
+      return Boolean(parsed && parsed.role && parsed.email);
+    } catch {
+      return false;
+    }
   },
 
   setCurrentUser(user: AuthUser): void {

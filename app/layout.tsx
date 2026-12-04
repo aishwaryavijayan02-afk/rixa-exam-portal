@@ -3,6 +3,7 @@ import { Inter, Plus_Jakarta_Sans } from "next/font/google";
 import "./globals.css";
 import SupabaseSync from "./components/SupabaseSync";
 import PenCursor from "./components/PenCursor";
+import AuthGate from "./components/AuthGate";
 
 const inter = Inter({
   subsets: ["latin"],
@@ -53,6 +54,7 @@ export default function RootLayout({
         />
       </head>
       <body>
+        <AuthGate />
         <SupabaseSync />
         <PenCursor />
         {children}

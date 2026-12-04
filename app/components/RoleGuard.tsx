@@ -183,36 +183,6 @@ export default function RoleGuard({ route, children }: RoleGuardProps) {
             </span>
           </div>
 
-          {/* Quick Switch Role Buttons for Testing */}
-          <div style={{ width: "100%", marginBottom: "20px" }}>
-            <span style={{ fontSize: "11.5px", fontWeight: 600, color: "#64748b", display: "block", marginBottom: "8px" }}>
-              Switch Role to Test Access:
-            </span>
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: "8px" }}>
-              {(["STAFF", "HOD", "DEAN", "SCRUTINIZER", "COE"] as UserRole[]).map((r) => (
-                <button
-                  key={r}
-                  type="button"
-                  onClick={() => {
-                    authStore.loginAs(r);
-                  }}
-                  style={{
-                    padding: "8px 4px",
-                    borderRadius: "8px",
-                    border: r === user.role ? "2px solid #d4a780" : "1px solid #cbd5e1",
-                    background: r === user.role ? "#e0e7ff" : "#ffffff",
-                    color: r === user.role ? "#c07d42" : "#334155",
-                    fontSize: "11.5px",
-                    fontWeight: 700,
-                    cursor: "pointer",
-                    transition: "all 0.15s ease",
-                  }}
-                >
-                  {r}
-                </button>
-              ))}
-            </div>
-          </div>
 
           {/* Return Button */}
           <button
